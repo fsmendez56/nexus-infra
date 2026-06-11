@@ -1,0 +1,132 @@
+#!/bin/bash
+# Bootstrap del nodo de la API Nexus (eval).
+# Corre como root via cloud-init la primera vez que arranca la EC2.
+
+set -euxo pipefail
+
+# 1. Paquetes base
+dnf update -y
+dnf install -y nodejs npm
+
+# 2. AZ desde IMDSv2
+TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" \
+  -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+NODE_AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
+  http://169.254.169.254/latest/meta-data/placement/availability-zone)
+INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" \
+  http://169.254.169.254/latest/meta-data/instance-id)
+
+# 3. Codigo de la API
+mkdir -p /opt/nexus
+cat > /opt/nexus/server.js <<'JS'
+const http = require('http');
+const { Client } = require('pg');
+
+const PORT = 8080;
+
+const handler = async (req, res) => {
+  const node_id = process.env.NODE_ID;
+  const node_az = process.env.NODE_AZ;
+  const instance_id = process.env.INSTANCE_ID;
+
+  if (req.url === '/' || req.url === '/info') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      service: 'nexus-api-eval',
+      node_id,
+      node_az,
+      instance_id,
+      message: 'Servicio A (API) respondiendo. Probar /health para tocar la BD.'
+    }, null, 2));
+    return;
+  }
+
+  if (req.url === '/health') {
+    let db_status = 'unknown', db_result = null, db_error = null;
+    const client = new Client({
+      host: process.env.DB_HOST,
+      user: process.env.DB_USER,
+      password: process.env.DB_PASS,
+      database: process.env.DB_NAME,
+      port: 5432,
+      connectionTimeoutMillis: 5000,
+    });
+    try {
+      await client.connect();
+      const r = await client.query(
+        "SELECT NOW() AS ts, current_database() AS db, inet_server_addr()::text AS server_ip"
+      );
+      await client.end();
+      db_status = 'ok';
+      db_result = r.rows[0];
+    } catch (e) {
+      db_status = 'error';
+      db_error = e.message;
+    }
+
+    console.log(JSON.stringify({
+      event: 'health_check',
+      node_id, node_az, instance_id,
+      db: db_status,
+      ts: new Date().toISOString()
+    }));
+
+    res.writeHead(db_status === 'ok' ? 200 : 500, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      service: 'nexus-api-eval',
+      node_id, node_az, instance_id,
+      db: db_status,
+      db_result,
+      db_error,
+      ts: new Date().toISOString()
+    }, null, 2));
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'not found', tried: req.url }));
+};
+
+http.createServer(handler).listen(PORT, () => {
+  console.log(`[nexus-api-eval] listening on ${PORT}`);
+});
+JS
+
+# 4. Dependencias Node
+cd /opt/nexus
+npm init -y
+npm install pg@8
+
+# 5. Variables de entorno
+cat > /opt/nexus/nexus.env <<EOF
+DB_HOST=${db_host}
+DB_USER=${db_user}
+DB_PASS=${db_pass}
+DB_NAME=${db_name}
+NODE_ID=${node_id}
+NODE_AZ=$NODE_AZ
+INSTANCE_ID=$INSTANCE_ID
+EOF
+
+# 6. Servicio systemd
+cat > /etc/systemd/system/nexus.service <<EOF
+[Unit]
+Description=Nexus eval API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/nexus/nexus.env
+ExecStart=/usr/bin/node /opt/nexus/server.js
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now nexus.service
